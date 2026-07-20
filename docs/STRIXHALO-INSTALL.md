@@ -161,15 +161,28 @@ rocminfo | grep -A80 'Name:.*gfx1151'   # Strix Halo
 ```
 
 ### Expert-cache / fetch sizing per RAM
-- **96 GB (HX 370):** after an ~80 GB model + runtime in the 96 GB GTT, only
-  ~16 GB remains for OS + host expert cache. Keep
-  `DS4_CUDA_HOST_EXPERT_CACHE_GB=8` (or lower) so the OS isn't starved; raise
-  toward 16 only when running the smaller DeepSeek (~81 GB, fits with headroom).
-- **128 GB (Strix Halo):** `DS4_CUDA_HOST_EXPERT_CACHE_GB=16` (doc default) is fine.
-- Tune `--ssd-streaming-cache-experts` (default 64) and
-  `DS4_CUDA_PARALLEL_FETCH_THREADS` against your core count (HX 370 = 12 Zen5
-  cores; Strix Halo = 16 Zen5). More threads helps hide SSD latency but costs
-  CPU the orchestration shares.
+The `ds4` defaults assume the 16-core / 128 GB Strix Halo. Tune per machine
+(see `scripts/serve.sh`, which sets these automatically):
+
+| Knob | HX 370 (96 GB) | Strix Halo (128 GB) | Why |
+|------|----------------|---------------------|-----|
+| `DS4_CUDA_HOST_EXPERT_CACHE_GB` | `8` | `16` | after ~80 GB model + runtime, only ~16 GB left for OS + cache |
+| `DS4_CUDA_PARALLEL_FETCH_THREADS` | `12` | `16` | match the CPU core count (12 vs 16 Zen5) |
+| `DS4_CUDA_ARENA_VRAM_RESERVE_GB` | `6` | `8` | headroom for batch kernels on the smaller APU |
+| `DS4_CUDA_FETCH_BUFFERED` | `1` | `0` | **see below** |
+| `DS4_CUDA_FETCH_QD` | `64` | `64` | io_uring queue depth (fine on PCIe4 NVMe) |
+
+**Buffered reads are the big HX 370 win.** `DS4_CUDA_FETCH_BUFFERED=1` switches
+the fetch engine from O_DIRECT streaming to buffered/page-cache reads. On 96 GB,
+an ~80 GB model (Hy3, DeepSeek V4 Flash) **fits in RAM** — after the first load
+the whole model sits in the page cache, so every subsequent load/run does **zero
+SSD I/O**. Keep O_DIRECT streaming (`FETCH_BUFFERED=0`) on 128 GB for the 196 GB
+GLM, which cannot fit. (`DS4_CUDA_HOST_CACHE_STATE=file` persists the warm
+expert cache across runs.)
+
+Other knobs (defaults fine to start): `DS4_CUDA_FETCH_URING` (io_uring on),
+`DS4_CUDA_SSD_STREAMING_CACHE_EXPERTS` (per-run, 64), `DS4_GLM_CUDA_UNSAFE=1`
+needed for the GLM path (matches the project's run examples).
 
 ### OS / CPU hints (HX 370)
 - Pin the server to the CPU cores to keep the iGPU's compute lanes unencumbered
