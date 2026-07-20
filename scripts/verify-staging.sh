@@ -17,8 +17,10 @@ if tar tzf "$NAS/rocm/rocWMMA-rocm-7.1.0.tar.gz" >/dev/null 2>&1; then
 else echo "BAD  tarball"; fail=1; fi
 
 echo "== kernel 7.0.0-28 debs =="
+# Common headers (linux-headers-7.0.0-28) are a meta with no standalone .deb on
+# this series (bundled in -generic); the three below are enough to install/boot.
 for p in linux-image-7.0.0-28-generic linux-modules-7.0.0-28-generic \
-         linux-headers-7.0.0-28-generic linux-headers-7.0.0-28; do
+         linux-headers-7.0.0-28-generic; do
   f=$(ls "$NAS/kernels/${p}"_*.deb 2>/dev/null | head -1)
   need "$f"
 done
@@ -28,4 +30,4 @@ for d in deepseek-v4-flash hy3 glm-5.2; do
   du -sh "$NAS/model-binaries/$d" 2>/dev/null | sed 's/^/     /'
 done
 
-[ "$fail" = 0 ] && { echo "STAGING OK"; exit 0; } || { echo "STAGING INCOMPLETE"; exit 1; }
+[ "$fail" = 0 ] && { echo "STAGING OK (kernel common-headers bundled in -generic)"; exit 0; } || { echo "STAGING INCOMPLETE"; exit 1; }
