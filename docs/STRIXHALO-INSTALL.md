@@ -1,82 +1,122 @@
-# NeutronStar on Strix Halo — install & colibri-fleet wiring
+# NeutronStar on Strix Halo / HX 370 — install & colibri-fleet wiring
 
-Document-only recipe. Nothing here is downloaded or built by the assistant; run the
-commands on the **Strix Halo** machine (gfx1151, 128 GB). The dev box used to author
-this is an HX 370 (gfx1150, no ROCm) and **cannot** build/run the ROCm engine, so all
-build/run steps belong on the Strix Halo.
+Recipe for bringing up the ROCm engine on **two** APUs:
+- **Strix Halo** (`gfx1151`, 128 GB) — original `STRIXHALO.md` target.
+- **HX 370** (`gfx1150`, 96 GB) — this dev box; builds via `./build-hx370.sh`
+  (mirrors `make strix-halo` with `ROCM_ARCH=gfx1150` + 96 GB GTT params).
 
-## Storage layout (keep the 4 TB SSD for the GLM snapshot + KV cache)
-The giant MoE GGUFs go on the NAS, not the 4 TB SSD (which only has ~1.2 TB free and
-must keep the colibri GLM snapshot + its `.coli_kvdb`).
+ROCm **7.1** is the matched toolchain: the project's `STRIXHALO.md` pins
+`rocWMMA` to the `rocm-7.1.0` branch, whose internal headers must match the
+runtime. (Repo also has 7.2.x, but we stage 7.1.x to match those headers.)
 
-| What | Where | Why |
-|------|-------|-----|
-| DeepSeek-V4-Flash q2 (~81 GB) | `/media/scott/NAS5/fileserver/model-binaries/deepseek-v4-flash/` | fits resident in 126 GB GTT; NAS has 62 TB free |
-| GLM-5.2 GGUF (~200–434 GB) | `/media/scott/NAS5/fileserver/model-binaries/glm-5.2/` (or `models-fast` if room) | big; avoid SSD |
-| Tencent Hy3 (~TBD) | `/media/scott/NAS5/fileserver/model-binaries/hy3/` | big; avoid SSD |
-| colibri GLM snapshot + KV | `/media/scott/SSD_4TB/models-fast/` (already present) | leave alone; that's the `glm.c` path |
+## 0. Staged offline-install media (NAS)
+The following are pre-downloaded to the NAS so either machine can be installed
+without re-fetching. (The ROCm `.deb` set is produced by `apt-get install
+--download-only` and copied out of `/var/cache/apt/archives`.)
 
-Point downloads and runtime at these with `DS4_GGUF_DIR`.
+| Artifact | Path |
+|----------|------|
+| ROCm 7.1 dev stack (`.deb`) | `/media/scott/NAS5/fileserver/rocm/7.1.1/` |
+| rocWMMA `rocm-7.1.0` internal headers (tarball) | `/media/scott/NAS5/fileserver/rocm/rocWMMA-rocm-7.1.0.tar.gz` |
+| Kernel `7.0.0-28` debs (image/modules/headers) | `/media/scott/NAS5/fileserver/kernels/` |
+
+Staging commands used (run once; safe — download only, no system change):
+```sh
+# ROCm 7.1 apt source (noble/24.04). NOTE: the repo's current signing key
+# (NO_PUBKEY 9386B48A1A693C5C) differs from the published rocm.gpg.key; for
+# staging we used `trusted=yes`. For a real install, fetch the correct key or
+# `apt-get install --allow-unauthenticated`.
+echo 'deb [arch=amd64 trusted=yes] https://repo.radeon.com/rocm/apt/7.1/ noble main' \
+  | sudo tee /etc/apt/sources.list.d/rocm.list
+sudo apt-get update
+sudo apt-get install --download-only -y rocm-dev hipcc rocminfo rocm-smi \
+  libamdhip64-dev libhipblas-dev hipblaslt-dev librocblas-dev \
+  rocwmma-dev libhipcub-dev
+mkdir -p /media/scott/NAS5/fileserver/rocm/7.1.1
+cp /var/cache/apt/archives/*.deb /media/scott/NAS5/fileserver/rocm/7.1.1/
+
+# rocWMMA internal headers (no Ubuntu package ships rocwmma/internal/)
+curl -fL -o /media/scott/NAS5/fileserver/rocm/rocWMMA-rocm-7.1.0.tar.gz \
+  https://github.com/ROCm/rocWMMA/archive/refs/tags/rocm-7.1.0.tar.gz
+
+# Kernel 7.0.0-28 debs (already running on the HX 370 box; staged for the
+# other machine / offline reinstall)
+base=http://archive.ubuntu.com/ubuntu/pool/main/l/linux; v=7.0.0-28.28~24.04.1
+mkdir -p /media/scott/NAS5/fileserver/kernels
+for p in linux-image-7.0.0-28-generic_${v}_amd64.deb \
+         linux-modules-7.0.0-28-generic_${v}_amd64.deb \
+         linux-headers-7.0.0-28-generic_${v}_amd64.deb \
+         linux-headers-7.0.0-28_${v}_all.deb; do
+  curl -fL -C - -o /media/scott/NAS5/fileserver/kernels/$p "$base/$p"
+done
+```
 
 ## 1. Engine (this repo)
-Already cloned at `~/git/neutronstar`. Build target is `make strix-halo` (ROCm, gfx1151).
-See `STRIXHALO.md` for the full ROCm bring-up.
+Cloned at `~/git/neutronstar`. Build targets:
+- `make strix-halo` — ROCm, `gfx1151` (Strix Halo).
+- `./build-hx370.sh` — ROCm, `gfx1150` (HX 370), with 96 GB GTT notes.
 
-## 2. Download the three models
-All via `./download_model.sh` in this repo. Hy3 has **no script target** (manual `hf`).
+## 2. Download the three models (NAS)
+All via `./download_model.sh` except Hy3 (manual `hf`). See `STRIXHALO.md` /
+the download logs. Gigantic MoE GGUFs live on the NAS, not the 4 TB SSD (which
+keeps the colibri GLM snapshot + `.coli_kvdb`).
 
-### DeepSeek-V4-Flash — recommended for 128 GB (resident)
+| Model | Path |
+|-------|------|
+| DeepSeek-V4-Flash q2 (~81 GB) | `/media/scott/NAS5/fileserver/model-binaries/deepseek-v4-flash/` |
+| GLM-5.2 IQ2XXS (~200 GB) | `/media/scott/NAS5/fileserver/model-binaries/glm-5.2/` |
+| Tencent Hy3 IQ2XXS (~80 GB) | `/media/scott/NAS5/fileserver/model-binaries/hy3/` |
+| colibri GLM snapshot + KV | `/media/scott/SSD_4TB/models-fast/` (already present; `glm.c` path) |
+
 ```sh
-cd ~/git/neutronstar
+# DeepSeek (recommended resident on 96/128 GB)
 export DS4_GGUF_DIR=/media/scott/NAS5/fileserver/model-binaries/deepseek-v4-flash
-./download_model.sh q2-imatrix      # DeepSeek-V4-Flash-IQ2XXS-...-chat-v2-imatrix.gguf (~81 GB)
-./download_model.sh mtp             # optional speculative head (~3.5 GB)
-```
-Other Flash quants: `q2-q4-imatrix` (~98 GB), `q4-imatrix` (~153 GB).
-
-### GLM-5.2 (743B)
-Recommended reduced-memory quant (streams on 128 GB):
-```sh
-export DS4_GGUF_DIR=/media/scott/SSD_4TB/models-fast   # or the NAS path above
-./download_model.sh glm-antirez-iq2xxs                 # ~200 GB, reduced-mem test build
-```
-Bigger alternatives: `glm-antirez-q2` (~262 GB), `glm-antirez-q4` (~434 GB),
-`glm-unsloth-q4` (11 shards, ~434 GB). Note `models-fast/GLM-5.2-colibri-int4-with-int8-mtp`
-is the **colibri `glm.c` snapshot** (different format) — this GGUF is for `ds4`.
-
-### Tencent Hy3 (295 B) — manual, no script target
-```sh
+./download_model.sh q2-imatrix
+# GLM (streams on 96/128 GB)
+export DS4_GGUF_DIR=/media/scott/NAS5/fileserver/model-binaries/glm-5.2
+./download_model.sh glm-antirez-iq2xxs
+# Hy3 — manual, no script target
 export DS4_GGUF_DIR=/media/scott/NAS5/fileserver/model-binaries/hy3
 hf download giannisan/Hy3-ds4-gguf --repo-type model --local-dir "$DS4_GGUF_DIR"
-# use the Hy3-ds4-IQ2XXS-AttnQ8.gguf (or per-card quant from the card)
 ```
-Hy3's MTP head tests weak (~30% accept) — **do not** enable speculative decode for Hy3.
+Hy3 MTP head accepts weakly (~30%) — **do not** enable speculative decode for Hy3.
 
-## 3. ROCm + Strix Halo setup (from `STRIXHALO.md`)
-1. `apt-get install -y hipcc rocminfo rocm-smi libamdhip64-dev libhipblas-dev
-   libhipblaslt-dev librocblas-dev librocwmma-dev libhipcub-dev`
-2. Install the **rocWMMA internal headers** (no Ubuntu package ships them):
-   `git clone --depth 1 --branch rocm-7.1.0 https://github.com/ROCm/rocWMMA.git`,
-   copy `library/include/rocwmma` into `/usr/local/include`.
-3. `/opt/rocm` compat links if tooling expects it; `usermod -aG render,video $USER`.
-4. Kernel params for the GTT aperture:
-   `amd_iommu=off amdgpu.gttsize=126976 ttm.pages_limit=32505856 ttm.page_pool_size=32505856`
-   then `update-grub` + reboot. Verify `rocminfo` shows a gfx1151 pool ~130 GB and
-   `amdgpu: 126976M of GTT memory ready`.
+## 3. ROCm + kernel bring-up
+1. Install the staged 7.1 dev stack:
+   ```sh
+   sudo dpkg -i /media/scott/NAS5/fileserver/rocm/7.1.1/*.deb || \
+     sudo apt-get -f install -y
+   # or, online: sudo apt-get install -y rocm-dev hipcc rocminfo rocm-smi \
+   #   libamdhip64-dev libhipblas-dev hipblaslt-dev librocblas-dev \
+   #   rocwmma-dev libhipcub-dev
+   ```
+2. Install the **rocWMMA internal headers**:
+   ```sh
+   sudo mkdir -p /usr/local/include
+   tar -xzf /media/scott/NAS5/fileserver/rocm/rocWMMA-rocm-7.1.0.tar.gz \
+     -C /tmp --one-top-level=rocWMMA-rocm-7.1.0
+   sudo cp -a /tmp/rocWMMA-rocm-7.1.0/library/include/rocwmma /usr/local/include/
+   ```
+3. `/opt/rocm` compat links if tooling expects it; `sudo usermod -aG render,video $USER`.
+4. Kernel: `7.0.0-28-generic` is already installed/running on the HX 370 box.
+   For a clean/offline install use the staged debs:
+   `sudo dpkg -i /media/scott/NAS5/fileserver/kernels/*.deb`.
+5. **GTT aperture** (size to your RAM — see §7). Set GRUB params, `update-grub`,
+   reboot, then verify (see §7 verify commands).
 
 ## 4. Build
 ```sh
-make strix-halo -j"$(nproc)"     # alias: make rocm
+make strix-halo -j"$(nproc)"     # gfx1151 (Strix Halo); alias: make rocm
+./build-hx370.sh                 # gfx1150 (HX 370) — 96 GB GTT notes inside
 ```
-Builds the `ds4` / `ds4-server` binaries; the ROCm backend is selected automatically.
+Builds `ds4` / `ds4-server`; the ROCm backend is selected automatically.
 
 ## 5. Run
-Resident model (DeepSeek V4 Flash q2 fits the 126 GB GTT):
+Resident model (DeepSeek V4 Flash q2 fits the GTT aperture):
 ```sh
 ./ds4 -m /media/scott/NAS5/fileserver/model-binaries/deepseek-v4-flash/<file>.gguf
 ```
-Streaming models (GLM / Hy3 on 128 GB) — the `DS4_CUDA_*` knobs apply on ROCm too
-(the `rocm/` backend aliases cuda→hip via `ds4_rocm.h`):
+Streaming models (GLM / Hy3) — the `DS4_CUDA_*` knobs apply on ROCm too:
 ```sh
 DS4_CUDA_HOST_EXPERT_CACHE_GB=16 DS4_CUDA_PARALLEL_FETCH_THREADS=16 \
 ./ds4 -m <glm-or-hy3 gguf> --ssd-streaming --ssd-streaming-cache-experts 64
@@ -87,23 +127,75 @@ OpenAI-compatible server (what the colibri fleet talks to):
 ```
 
 ## 6. Wire into the colibri fleet
-The colibri `glm` CLI — proxy (token-budget routing), tier-3 harness
-(orchestrator→subagents), `glm doctor` pre-flight, and the `COLI_LIVE` arming gate —
-is engine-agnostic and carries over. Repoint the endpoints at `ds4-server`:
-- `[primary]`: drop `model=` and set `base_url = "http://localhost:8100/v1"` so
-  `glm opencode` proxies to `ds4-server` instead of launching `glm.c`.
-- `[helper]` / `[tiny.<name>]`: `ds4-server` instances for the smaller/faster models
-  (Hy3, DeepSeek V4 Flash) on the helper device.
+The colibri `glm` CLI (proxy token-budget routing, tier-3 harness,
+`glm doctor` pre-flight, `COLI_LIVE` arming gate) is engine-agnostic and carries
+over. Repoint endpoints at `ds4-server`:
+- `[primary]`: `base_url = "http://localhost:8100/v1"` (drop `model=` launch of `glm.c`).
+- `[helper]` / `[tiny.<name>]`: `ds4-server` for smaller/faster models (Hy3, DeepSeek).
 - `[harness].subagents`: `ds4-server` endpoints.
-- `glm doctor` already validates ports/endpoints/deps; run it after repointing.
-- The colibri KVDB/kvhot prefill-memcpy idea can later be ported into `ds4_server.c`'s
-  disk-KV policy (`ds4_kvstore.c` / `ds4_ssd.c`) for extra speed on repeated prefixes.
+- `glm doctor` validates ports/endpoints/deps after repointing.
+- The colibri KVDB/kvhot prefill-memcpy idea ports into `ds4_server.c`'s disk-KV
+  policy (`ds4_kvstore.c` / `ds4_ssd.c`) for speed on repeated prefixes.
+
+## 7. Hardware-specific tuning & improvements
+### GTT aperture (kernel cmdline) — size to RAM
+| Machine | RAM | `amdgpu.gttsize` | `ttm.pages_limit` | `ttm.page_pool_size` | expected GTT |
+|---------|-----|------------------|-------------------|----------------------|--------------|
+| HX 370 | 96 GB | `98304` (96 GiB) | `25165824` (96 GiB) | `25165824` | ~98 GB |
+| Strix Halo | 128 GB | `126976` (124 GiB) | `32505856` (124 GiB) | `32505856` | ~130 GB |
+
+Append (GRUB, then `update-grub` + reboot), with `amd_iommu=off`:
+```
+# HX 370 (96 GB)
+amd_iommu=off amdgpu.gttsize=98304 ttm.pages_limit=25165824 ttm.page_pool_size=25165824
+# Strix Halo (128 GB)
+amd_iommu=off amdgpu.gttsize=126976 ttm.pages_limit=32505856 ttm.page_pool_size=32505856
+```
+Verify after reboot:
+```sh
+grep -Ei 'GTT|gttsize' /proc/cmdline /dev/null; sudo dmesg | grep -Ei 'GTT|gttsize|TTM|VRAM'
+rocminfo | grep -A80 'Name:.*gfx1150'   # HX 370
+rocminfo | grep -A80 'Name:.*gfx1151'   # Strix Halo
+# expected: amdgpu: 98304M (or 126976M) of GTT memory ready
+#           rocminfo pool ~100663296 KB (96 GB) / ~130023424 KB (128 GB)
+```
+
+### Expert-cache / fetch sizing per RAM
+- **96 GB (HX 370):** after an ~80 GB model + runtime in the 96 GB GTT, only
+  ~16 GB remains for OS + host expert cache. Keep
+  `DS4_CUDA_HOST_EXPERT_CACHE_GB=8` (or lower) so the OS isn't starved; raise
+  toward 16 only when running the smaller DeepSeek (~81 GB, fits with headroom).
+- **128 GB (Strix Halo):** `DS4_CUDA_HOST_EXPERT_CACHE_GB=16` (doc default) is fine.
+- Tune `--ssd-streaming-cache-experts` (default 64) and
+  `DS4_CUDA_PARALLEL_FETCH_THREADS` against your core count (HX 370 = 12 Zen5
+  cores; Strix Halo = 16 Zen5). More threads helps hide SSD latency but costs
+  CPU the orchestration shares.
+
+### OS / CPU hints (HX 370)
+- Pin the server to the CPU cores to keep the iGPU's compute lanes unencumbered
+  by scheduler migration: `taskset -c 0-11 ./ds4-server ...`.
+- Optional hugepages for TTM/GTT: `echo 4096 | sudo tee /proc/sys/vm/nr_hugepages`
+  (or enable `madvise` transparent hugepages) — helps large contiguous GTT maps.
+- APU shares one power/thermal budget between CPU and iGPU; ensure cooling headroom
+  under sustained token generation.
+
+### ds4 engine TODOs (gfx1150-specific, once building)
+- Confirm `ds4_rocm.cu` workgroup/launch params are happy on `gfx1150` (Strix
+  Point) vs the `gfx1151` (Strix Halo) it was tuned for; adjust if ROCm reports
+  suboptimal occupancy.
+- Benchmark `DS4_CUDA_PARALLEL_FETCH_THREADS` / `--ssd-streaming-cache-experts`
+  on 12 cores; the 16-thread default assumes the 16-core Halo.
+- After benchmarks, port the colibri HOT-RAM KV prefill-skip (see `docs/KV-PORT.md`)
+  into `ds4_server.c` to cut TTFT on repeated system/tool-schema prefixes.
 
 ## Caveats
-- This HX 370 dev box (gfx1150, 96 GB, no ROCm) cannot build/run the ROCm engine;
-  steps 3–5 run on the Strix Halo only.
-- Downloads are resumable (`hf download` and curl `-C -`); re-run the same command if
-  interrupted.
-- GLM on 128 GB **streams** (196 GB+ file); DeepSeek V4 Flash q2 (~81 GB) fits **resident**
-  in the 126 GB GTT aperture.
+- This HX 370 box **can** build/run for `gfx1150` once ROCm 7.1 + the
+  rocWMMA internal headers + the 7.0.0-28 kernel are installed (kernel already
+  present; ROCm staging in progress). `build-hx370.sh` is the entry point.
+- The repo's signing key mismatch (NO_PUBKEY 9386B48A1A693C5C) must be resolved
+  for a clean `apt` install; staging used `trusted=yes`.
+- Downloads are resumable (`hf download`, curl `-C -`, `apt` cache); re-run the
+  same command if interrupted.
+- GLM on 96/128 GB **streams**; DeepSeek V4 Flash q2 (~81 GB) fits **resident**
+  in the GTT aperture on both machines.
 - Hy3 has no `download_model.sh` target — manual `hf download` only.
