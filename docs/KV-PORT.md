@@ -46,32 +46,45 @@ uint64_t hot_used_bytes; uint64_t hot_budget_bytes;
 
 ### 2. Load short-circuit (`ds4_kvstore_try_load_text`, ~`ds4_kvstore.c:1229`)
 After `ds4_kvstore_find_text_prefix` (or before it), also check the RAM map by
-`sha`. On hit, wrap the in-memory payload in `fmemopen` and reuse the existing
-load path:
+`sha`. On hit, reuse `ds4_session_load_snapshot()` — it wraps `ptr/len` in
+`fmemopen` and calls `ds4_session_load_payload` internally (see `ds4.c:38209`),
+so no file I/O and no new code path:
 ```c
 int hot = kv_hot_find(kc, text_sha);          /* sha of prompt_text[:text_bytes] */
 if (hot >= 0) {
-    FILE *mf = fmemopen(kc->hot[hot].payload, kc->hot[hot].payload_bytes, "rb");
-    if (mf && ds4_session_load_payload(session, mf, kc->hot[hot].payload_bytes, err, err_len) == 0) {
-        /* rebuild effective_prompt from stored tokens + tokenize suffix (same as disk path) */
-        ds4_kvstore_build_prompt_from_exact_prefix_and_text_suffix(engine, loaded_tokens, prompt_text + text_bytes, effective_prompt);
-        ... set result, return loaded;
+    ds4_session_snapshot snap = { .ptr = kc->hot[hot].payload,
+                                  .len = kc->hot[hot].payload_bytes };
+    if (ds4_session_load_snapshot(session, &snap, err, err_len) == 0) {
+        const ds4_tokens *loaded_tokens = ds4_session_tokens(session);
+        if (loaded_tokens && loaded_tokens->len == (int)kc->hot[hot].tokens) {
+            ds4_kvstore_build_prompt_from_exact_prefix_and_text_suffix(
+                engine, loaded_tokens, prompt_text + text_bytes, effective_prompt);
+            /* set result + return loaded (identical to the disk-hit path) */
+        } else ds4_session_invalidate(session);
     }
-    if (mf) fclose(mf);
 }
 /* else fall through to existing disk path */
 ```
 This is the HOT-RAM prefill-skip: identical lossless semantics, just no disk I/O.
+(`ds4_session_snapshot` and `ds4_session_load_snapshot` are declared in `ds4.h`.)
 
-### 3. Store mirror (`ds4_kvstore_store_live_prefix_text`, after the file is written, ~`ds4_kvstore.c:1138`)
-Copy the staged payload buffer into the RAM map (bounded LRU eviction by
-`hot_budget_bytes`, mirroring `ds4_kvstore_evict`'s scoring):
+### 3. Store mirror (`ds4_kvstore_store_live_prefix_text`, after the file is renamed into place, ~`ds4_kvstore.c:1107`)
+`ds4_session_payload_file` (ds4.h:147) is **only** `{ char *path; uint64_t bytes; }`
+— the raw KV bytes are written to the `.kv` file by `ds4_session_write_staged_payload`,
+not held in `staged`. So mirror by reading the payload region back from the
+just-written file and copying it into the RAM map keyed by `sha`:
 ```c
-kv_hot_insert(kc, sha, staged.bytes /* + text_bytes + tokens + quant/model */);
+/* off = DS4_KVSTORE_FIXED_HEADER + 4 + text_bytes;  len = payload_bytes */
+uint8_t *buf = kv_xmalloc(payload_bytes);
+FILE *rf = fopen(path, "rb");
+fseeko(rf, (off_t)off, SEEK_SET);
+fread(buf, 1, payload_bytes, rf);
+fclose(rf);
+kv_hot_insert(kc, sha, buf, payload_bytes, tokens, text_bytes, quant_bits, model_id, ext_flags);
 ```
-Exact `ds4_session_payload_file` field holding the raw bytes is TBD at
-implementation time (read `ds4_session_stage_payload` / `ds4_session_payload_file`
-in `ds4_session.c`); conceptually it is the same bytes written to the `.kv` file.
+(`kv_hot_insert` mallocs the entry, copies `buf`, and LRU-evicts by
+`hot_budget_bytes` like `ds4_kvstore_evict`.) The read-back is a few MB and only
+happens on store, so it is cheap versus the disk write it accompanies.
 
 ### 4. Lifecycle
 - `ds4_kvstore_open`: init hot map, read `KVHOT_GB`.
@@ -91,9 +104,19 @@ differ only in spacing miss. A normalized-text SHA1 variant (stored alongside
 the exact key) would lift hit rate — secondary optimization, do after the
 mirror works.
 
-## Open questions (resolve at build time)
-- `ds4_session_payload_file` exact field for the raw payload bytes (for the RAM copy).
-- Whether `fmemopen` is available in the ds4 build (POSIX; should be) — else add
-  a `ds4_session_load_payload_from_mem()` variant.
+## Status: fully specified (resolved during prep)
+- Raw payload bytes: `ds4_session_payload_file` is only `{char *path; uint64_t bytes}`
+  (ds4.h:147); the bytes live in the `.kv` file, so the store mirror reads the
+  payload region back (offset `DS4_KVSTORE_FIXED_HEADER + 4 + text_bytes`,
+  length `payload_bytes`). No struct change needed for the bytes themselves.
+- RAM load path: use `ds4_session_load_snapshot()` (ds4.c:38209), which wraps
+  `ptr/len` in `fmemopen` and calls `ds4_session_load_payload` — `fmemopen` is
+  already used by the snapshot path, so it is available; do **not** hand-roll it.
+- Struct to add: `kv_hot_entry` (+ `hot`/`hot_len`/`hot_cap`/`hot_used_bytes`/
+  `hot_budget_bytes` in `ds4_kvstore`) as in §1. `hot_budget_bytes` from `KVHOT_GB`
+  (default 0.5; raise to ~4 GB on HX 370 since RAM is plentiful).
 - Benchmark: compare tok/s + TTFT with/without the HOT tier on HX 370 vs Strix
-  Halo using `bench-strix-halo.sh`.
+  Halo using `bench-strix-halo.sh`, and colibri `glm neutronstar bench`.
+
+The port is now a near-mechanical edit to `ds4_kvstore.c` / `ds4_kvstore.h`; it
+can be implemented and compiled once ROCm is installed on the target APU.

@@ -125,6 +125,11 @@ OpenAI-compatible server (what the colibri fleet talks to):
 ```sh
 ./ds4-server --ctx 100000 --port 8100     # run --help for all flags
 ```
+For boot autostart, install the systemd unit: copy `scripts/ds4-server.default`
+to `/etc/default/ds4-server` (set `DS4_MODEL`), then
+`sudo cp scripts/ds4-server.service /etc/systemd/system/ &&
+sudo systemctl enable --now ds4-server`. This runs the `serve.sh` wrapper, which
+sets the per-machine `DS4_CUDA_*` knobs (incl. the HX 370 buffered-read win).
 
 ## 6. Wire into the colibri fleet
 The colibri `glm` CLI (proxy token-budget routing, tier-3 harness,

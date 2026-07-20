@@ -1,0 +1,19 @@
+[Unit]
+Description=NeutronStar ds4-server
+After=network.target
+
+[Service]
+Type=simple
+User=scott
+# Configure model / machine / port in /etc/default/ds4-server (copy from
+# scripts/ds4-server.default). serve.sh sets the DS4_CUDA_* knobs per machine.
+EnvironmentFile=/etc/default/ds4-server
+Environment=NEUTRONSTAR_DIR=/home/scott/git/neutronstar
+ExecStart=/home/scott/git/neutronstar/scripts/serve.sh ${DS4_MACHINE:-hx370} ${DS4_MODEL} ${DS4_PORT:-8100}
+Restart=on-failure
+RestartSec=5
+# Keep the iGPU's compute lanes free: pin ds4-server to the CPU cores.
+# CPUAffinity=0-11   # HX 370 (12 Zen5 cores); 0-15 on Strix Halo
+
+[Install]
+WantedBy=default.target

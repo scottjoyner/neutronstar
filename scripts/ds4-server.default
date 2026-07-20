@@ -1,0 +1,6 @@
+# Copy to /etc/default/ds4-server and edit DS4_MODEL to your GGUF.
+# Used by scripts/ds4-server.service.
+
+DS4_MODEL=/media/scott/NAS5/fileserver/model-binaries/glm-5.2/GLM-5.2-UD-IQ2_XXS_RoutedIQ2XXS_blk78Q2K.gguf
+DS4_MACHINE=hx370      # hx370 (96 GB) or halo (128 GB)
+DS4_PORT=8100
