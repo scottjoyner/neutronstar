@@ -11,7 +11,7 @@ set -e
 MACHINE="${1:-hx370}"
 case "$MACHINE" in
   hx370)    GTT=98304;  PAGES=25165824; POOL=25165824; ARCH=gfx1150 ;;
-  halo|strix) GTT=126976; PAGES=32505856; POOL=32505856; ARCH=gfx1151 ;;
+  halo|strix) GTT=81920; PAGES=20971520; POOL=20971520; ARCH=gfx1151 ;;
   *) echo "usage: $0 [hx370|halo]"; exit 1 ;;
 esac
 NAS=/media/scott/NAS5/fileserver
