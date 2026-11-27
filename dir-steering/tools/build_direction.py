@@ -60,7 +60,19 @@ def render_ds4_prompt(system: str, user: str, think: bool) -> str:
 
 
 def normalize(v: list[float]) -> list[float]:
+    """Return a unit vector, failing closed on non-finite input or norm.
+
+    A NaN/Inf activation dump (e.g. from an unfinished CUDA kernel) must not be
+    silently written as a steering vector: at runtime ds4 applies
+    ``y -= scale * direction * dot(direction, y)``, so one non-finite component
+    poisons every later token. Reject it here, before the .f32 is written, so a
+    broken capture exits non-zero instead of publishing a corrupt direction.
+    """
+    if not all(math.isfinite(x) for x in v):
+        raise ValueError("cannot normalize a vector containing NaN or infinity")
     n2 = sum(x * x for x in v)
+    if not math.isfinite(n2):
+        raise ValueError("cannot normalize a vector with non-finite squared norm")
     if n2 <= 0.0:
         return v
     inv = 1.0 / math.sqrt(n2)
