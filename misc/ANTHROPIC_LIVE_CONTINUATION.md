@@ -2,7 +2,7 @@
 
 ## Lessons To Reuse
 
-From `misc/SIMPLIFIED_NO_CANONICALIZATION_MODEL.md`:
+Core model (see `misc/RESPONSE_API.md`):
 
 - The sampled KV state is the most faithful state DS4 has.
 - Client-visible protocol objects should select that sampled state; they should
